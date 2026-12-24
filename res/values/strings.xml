@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name" translatable="false">QuadSplit</string>
+    <string name="xposed_description">Up to four apps in split screen on the unfolded Pixel Fold, started from the app menu in Recents</string>
+    <string name="menu_item">4-app split</string>
+    <string name="picked">%1$d of %2$d picked, tap more cards</string>
+    <string name="unsupported">This app doesn\'t support split screen</string>
+    <string name="start">Start</string>
+    <string name="cancel">Cancel</string>
+</resources>
