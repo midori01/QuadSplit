@@ -5,5 +5,6 @@
     <string name="picked">%1$d of %2$d picked, tap more cards</string>
     <string name="unsupported">This app doesn\'t support split screen</string>
     <string name="start">Start</string>
+    <string name="last">Last apps</string>
     <string name="cancel">Cancel</string>
 </resources>

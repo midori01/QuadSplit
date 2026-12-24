@@ -3,5 +3,6 @@
     <string name="picked">%1$d/%2$d 個を選択中。他のアプリをタップ</string>
     <string name="unsupported">このアプリは分割画面に対応していません</string>
     <string name="start">開始</string>
+    <string name="last">前回の組み合わせ</string>
     <string name="cancel">キャンセル</string>
 </resources>

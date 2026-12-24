@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** The apps picked so far, with a badge on each card and a bar at the top of Recents. */
 final class Selection {
@@ -50,7 +51,8 @@ final class Selection {
         }
     };
 
-    Selection(ViewGroup recents, Resources strings, Consumer<int[]> start, Runnable cancel) {
+    /** The last apps are looked up again on the tap, since cards can be dismissed meanwhile. */
+    Selection(ViewGroup recents, Resources strings, Supplier<int[]> last, Consumer<int[]> start, Runnable cancel) {
         this.context = recents.getContext();
         this.strings = strings;
         this.start = start;
@@ -72,6 +74,16 @@ final class Selection {
         gap.setMarginEnd(dp(16));
         bar.addView(hint, gap);
         bar.addView(cancelButton);
+        if (last.get() != null) {
+            TextView lastButton = button(strings.getString(R.string.last), android.R.color.transparent,
+                    android.R.color.system_on_surface_dark);
+            lastButton.setOnClickListener(v -> {
+                int[] tasks = last.get();
+                if (tasks != null) start.accept(tasks);
+                else bar.removeView(v);
+            });
+            bar.addView(lastButton);
+        }
         bar.addView(startButton);
         ViewGroup content = recents.getRootView().findViewById(android.R.id.content);
         FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);

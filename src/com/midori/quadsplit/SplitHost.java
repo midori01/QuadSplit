@@ -2,14 +2,17 @@ package com.midori.quadsplit;
 
 import static com.midori.quadsplit.MainHook.log;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.ActivityManager.RunningTaskInfo;
 import android.app.ActivityOptions;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
-import android.graphics.Color;
 import android.graphics.Point;
 import android.graphics.PointF;
 import android.graphics.Rect;
@@ -21,6 +24,7 @@ import android.view.SurfaceControl;
 import android.window.TaskAppearedInfo;
 import android.window.TaskCreationParams;
 import android.window.TaskPropertiesRequest;
+import android.window.TransitionInfo;
 import android.window.WindowContainerToken;
 import android.window.WindowContainerTransaction;
 
@@ -32,35 +36,30 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
 
 import io.github.libxposed.api.XposedInterface;
 
 /** Runs in SystemUI: owns one fullscreen root task with four cells next to the stock split screen. */
-final class SplitHost implements InvocationHandler, Divider.Listener {
+final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
     private static final int RECENTS_NOT_RUNNING = 1;
     private static final int RECENTS_ANIMATING = 4;
+    private static final String PREFERENCES = "quadsplit";
     private static final int MAX_CELLS = 4;
     private static final int WINDOWING_MODE_FULLSCREEN = 1;
     private static final int WINDOWING_MODE_MULTI_WINDOW = 6;
     private static final int TRANSIT_OPEN = 1;
+    private static final int TRANSIT_CLOSE = 2;
+    private static final int TRANSIT_TO_BACK = 4;
     private static final int TRANSIT_CHANGE = 6;
-    private static final int GAP_DP = 8;
-    private static final float MIN_SHARE = 0.2f;
-    private static final float[] SNAP_SHARES = {1 / 3f, 1 / 2f, 2 / 3f};
-    private static final float SNAP_RANGE = 0.03f;
-    private static final int SETTLE_MS = 400;
+    private static final int FADE_MS = 150;
+    private static final int SETTLE_MS = 200;
     private static final int START_SETTLE_MS = 2500;
-
-    private static final class Cell {
-        WindowContainerToken token;
-        SurfaceControl leash;
-        int taskId;
-        final Map<Integer, RunningTaskInfo> children = new LinkedHashMap<>();
-    }
 
     private final ClassLoader loader;
     private final Runnable settle = this::settle;
@@ -71,13 +70,20 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private Object organizer;
     private Object transitions;
     private Object listener;
-    private Object resizeHandler;
+    private Object transitionHandler;
+    private Object captions;
+    /** Transitions started here for new cell sizes and for apps sent away with Back. */
+    private final Set<Object> resizes = new HashSet<>();
+    private final Set<Object> closes = new HashSet<>();
+    private final Map<Object, ValueAnimator> fades = new HashMap<>();
     private Method createTask;
     private Method startTransition;
     private BroadcastReceiver receiver;
     private List<Object> recentsListeners;
     private Object recentsListener;
-    private boolean recentsOpen;
+    private Keyboard keyboard;
+    private Board board;
+    private Folded folded;
 
     private WindowContainerToken root;
     private SurfaceControl rootLeash;
@@ -87,20 +93,17 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private List<Cell> used = new ArrayList<>();
     private final Map<Integer, SurfaceControl> leashes = new HashMap<>();
     private long startedAt;
+    private boolean ignoringKeyboard;
 
-    private PointF split = new PointF(0.5f, 0.5f);
-    private PointF dragStart = split;
-    private boolean dragging;
-    private Layout layout;
-    private Divider vertical;
-    private Divider horizontal;
-    private final List<SurfaceControl> backgrounds = new ArrayList<>();
+    /** The grid that was open when the device was folded. */
+    private record Folded(int[] tasks, PointF split, boolean mirrored) {}
 
     /** The coordinator is given only after a hot reload, when SystemUI already has one. */
     SplitHost(XposedInterface xposed, ClassLoader loader, Object existing) throws ReflectiveOperationException {
         this.loader = loader;
         hookHandleMenu(xposed);
-        HandleButton.install(xposed, loader);
+        HandleButton.install(xposed, loader, this::isInGrid);
+        HandleLook.install(xposed, loader, this::isCellApp);
         if (existing != null) {
             attach(existing);
             return;
@@ -146,15 +149,17 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
             xposed.hook(m).intercept(chain -> {
                 int taskId = (int) chain.getArg(0);
                 if (!isInGrid(taskId)) return chain.proceed();
-                handler.post(() -> {
-                    try {
-                        leave(taskId);
-                    } catch (Throwable t) {
-                        log("Cannot go fullscreen", t);
-                    }
-                });
+                handler.post(() -> leaveWith(taskId));
                 return null;
             });
+        }
+    }
+
+    private boolean isCellApp(RunningTaskInfo app) {
+        try {
+            return cellOf(Reflect.get(app, "parentTaskId")) != null;
+        } catch (ReflectiveOperationException e) {
+            return false;
         }
     }
 
@@ -171,11 +176,14 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
         handler = Reflect.get(target, "mMainHandler");
         organizer = Reflect.get(target, "mTaskOrganizer");
         transitions = Reflect.get(target, "mTransitions");
+        captions = Reflect.<Optional<?>>get(target, "mWindowDecorViewModel").orElse(null);
         Class<?> listenerType = loader.loadClass("com.android.wm.shell.TaskListener");
         listener = Proxy.newProxyInstance(loader, new Class<?>[] {listenerType}, this);
+        board = new Board(context, loader, Reflect.get(Reflect.get(target, "mMainStage"), "mIconProvider"), this);
         createTask = Reflect.method(organizer.getClass(), "createTask", TaskCreationParams.class, listenerType);
         Class<?> handlerType = loader.loadClass("com.android.wm.shell.transition.Transitions$TransitionHandler");
-        resizeHandler = Proxy.newProxyInstance(loader, new Class<?>[] {handlerType}, this);
+        transitionHandler = Proxy.newProxyInstance(loader, new Class<?>[] {handlerType}, this);
+        Reflect.method(transitions.getClass(), "addHandler", handlerType).invoke(transitions, transitionHandler);
         startTransition = Reflect.method(transitions.getClass(), "startTransition", int.class,
                 WindowContainerTransaction.class, handlerType);
         receiver = new BroadcastReceiver() {
@@ -184,11 +192,10 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
                 int[] tasks = intent.getIntArrayExtra(MainHook.EXTRA_TASKS);
                 if (tasks == null || tasks.length < 2 || tasks.length > MAX_CELLS) return;
                 try {
-                    start(tasks);
+                    start(tasks, savedSplit(tasks.length), false);
                 } catch (Throwable t) {
                     log("Cannot start", t);
-                    used = new ArrayList<>();
-                    releaseDividers();
+                    clear();
                 }
             }
         };
@@ -205,28 +212,42 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
             context.unregisterReceiver(receiver);
             handler.removeCallbacks(settle);
             if (recentsListeners != null) recentsListeners.remove(recentsListener);
-            used = new ArrayList<>();
-            releaseDividers();
-            removeBackgrounds();
+            if (keyboard != null) keyboard.stop();
+            Reflect.<List<?>>get(transitions, "mHandlers").remove(transitionHandler);
+            clear();
             if (root == null) return;
             WindowContainerTransaction wct = new WindowContainerTransaction();
             for (Cell cell : cells) {
                 wct.clearAdjacentRoots(cell.token);
                 wct.reparentTasks(cell.token, null, null, null, false);
             }
-            Reflect.method(organizer.getClass(), "applyTransaction", WindowContainerTransaction.class)
-                    .invoke(organizer, wct);
+            apply(wct);
             Method delete = Reflect.method(organizer.getClass(), "deleteTask", WindowContainerToken.class);
             for (Cell cell : cells) delete.invoke(organizer, cell.token);
             delete.invoke(organizer, root);
         });
     }
 
-    private void start(int[] tasks) throws ReflectiveOperationException {
-        if (context.getResources().getConfiguration().smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) return;
+    private void clear() {
+        used = new ArrayList<>();
+        ignoringKeyboard = false;
+        if (keyboard != null) keyboard.reset();
+        board.clear();
+    }
+
+    private PointF savedSplit(int count) {
+        SharedPreferences saved = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
+        return new PointF(saved.getFloat("x" + count, 0.5f), saved.getFloat("y" + count, 0.5f));
+    }
+
+    private void start(int[] tasks, PointF split, boolean mirrored) throws ReflectiveOperationException {
+        Configuration screen = rootInfo == null ? context.getResources().getConfiguration()
+                : Reflect.get(rootInfo, "configuration");
+        if (screen.smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) return;
         WindowContainerTransaction wct = new WindowContainerTransaction();
-        watchRecents();
+        folded = null;
         ensureRoot(wct);
+        watch();
         for (Cell cell : cells) {
             for (Map.Entry<Integer, RunningTaskInfo> child : cell.children.entrySet()) {
                 if (Arrays.stream(tasks).noneMatch(id -> id == child.getKey())) {
@@ -234,8 +255,8 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
                 }
             }
         }
-        split = new PointF(0.5f, 0.5f);
-        arrange(wct, new ArrayList<>(cells.subList(0, tasks.length)));
+        board.clear();
+        arrange(wct, new ArrayList<>(cells.subList(0, tasks.length)), split, mirrored);
         for (int i = 0; i < tasks.length; i++) {
             wct.startTask(tasks[i], launchOptions(used.get(i)));
         }
@@ -269,7 +290,7 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
                     .setWindowingMode(WINDOWING_MODE_MULTI_WINDOW));
             Cell cell = new Cell();
             cell.token = token(info.getTaskInfo());
-            cell.taskId = info.getTaskInfo().taskId;
+            cell.info = info.getTaskInfo();
             cell.leash = info.getLeash();
             cells.add(cell);
             wct.setDisallowOverrideBoundsForChildren(cell.token, true);
@@ -285,32 +306,25 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     }
 
     /** Gives the listed cells their places and lets them all stay resumed side by side. */
-    private void arrange(WindowContainerTransaction wct, List<Cell> next) throws ReflectiveOperationException {
+    private void arrange(WindowContainerTransaction wct, List<Cell> next, PointF split, boolean mirrored)
+            throws ReflectiveOperationException {
         for (Cell cell : used) wct.clearAdjacentRoots(cell.token);
         used = next;
-        removeBackgrounds();
-        place(wct);
+        keyboard.onArranged();
+        ignoringKeyboard = false;
+        wct.setExcludeImeInsets(root, false);
+        Rect[] places = board.arrange(next, split, mirrored);
+        for (int i = 0; i < used.size(); i++) {
+            wct.setBounds(used.get(i).token, places[i]);
+            wct.setScreenSizeDp(used.get(i).token, 0, 0);
+        }
         wct.setAdjacentRoots(used.stream().map(c -> c.token).toArray(WindowContainerToken[]::new));
     }
 
-    private void place(WindowContainerTransaction wct) throws ReflectiveOperationException {
-        layout = new Layout(rootBounds, used.size(), dp(GAP_DP), split);
-        for (int i = 0; i < used.size(); i++) wct.setBounds(used.get(i).token, layout.cells[i]);
-        releaseDividers();
-        Rect v = layout.vertical, h = layout.horizontal;
-        boolean cross = used.size() == MAX_CELLS;
-        if (v != null) {
-            vertical = new Divider(context, rootLeash, v, true, cross ? h.centerY() - v.top : -1, this);
-        }
-        if (h != null) {
-            horizontal = new Divider(context, rootLeash, h, false, cross ? v.centerX() - h.left : -1, this);
-        }
-        if (recentsOpen) showDividers(false);
-    }
-
-    /** The first grid starts long after SystemUI has set up its Recents code. */
-    private void watchRecents() throws ReflectiveOperationException {
+    /** The first grid starts long after SystemUI has set up its Recents and keyboard code. */
+    private void watch() throws ReflectiveOperationException {
         if (recentsListeners != null) return;
+        keyboard = new Keyboard(loader, Reflect.get(coordinator, "mDisplayImeController"), this);
         Object recentTasks = Reflect.<Optional<?>>get(coordinator, "mRecentTasks").orElseThrow();
         List<Object> listeners = Reflect.get(Reflect.get(recentTasks, "mTransitionHandler"), "mStateListeners");
         recentsListener = Proxy.newProxyInstance(loader, new Class<?>[] {
@@ -320,124 +334,188 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     }
 
     private void onRecentsState(int state) {
-        if (state != RECENTS_ANIMATING && state != RECENTS_NOT_RUNNING) return;
-        recentsOpen = state == RECENTS_ANIMATING;
-        showDividers(!recentsOpen);
-    }
-
-    private void showDividers(boolean visible) {
-        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
-            if (vertical != null) vertical.setVisible(t, visible);
-            if (horizontal != null) horizontal.setVisible(t, visible);
-            t.apply();
+        switch (state) {
+            case RECENTS_ANIMATING -> board.setRecentsOpen(true);
+            case RECENTS_NOT_RUNNING -> board.setRecentsOpen(false);
+            default -> takeSnapshots();
         }
     }
 
-    private void releaseDividers() {
-        dragging = false;
-        if (vertical != null) vertical.release();
-        if (horizontal != null) horizontal.release();
-        vertical = null;
-        horizontal = null;
+    /** Recents takes a picture of the focused app only, the other cards would stay empty. */
+    private void takeSnapshots() {
+        if (used.isEmpty() || !isVisible()) return;
+        int[] tasks = used.stream().flatMap(c -> c.children.keySet().stream()).mapToInt(id -> id).toArray();
+        new Thread(() -> {
+            try {
+                Class<?> type = Class.forName("android.window.TaskSnapshotManager");
+                Object manager = Reflect.method(type, "getInstance").invoke(null);
+                Method take = Reflect.method(type, "takeSystemTaskSnapshot", int.class, boolean.class, boolean.class);
+                for (int task : tasks) take.invoke(manager, task, true, false);
+            } catch (ReflectiveOperationException e) {
+                log("Cannot take pictures for Recents", e);
+            }
+        }, "QuadSplitSnapshots").start();
     }
 
-    @Override
-    public void onDragStart() {
-        dragging = true;
-        dragStart = split;
-        removeBackgrounds();
-        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
-            showLayout(t);
-            for (Cell cell : used) addBackground(t, cell);
-            t.apply();
+    private boolean isVisible() {
+        try {
+            return rootInfo != null && Reflect.<Boolean>get(rootInfo, "isVisible");
         } catch (ReflectiveOperationException e) {
-            log("Cannot add backgrounds", e);
+            return false;
         }
-    }
-
-    /** Fills the part of a growing cell that its app does not cover until the drag ends. */
-    private void addBackground(SurfaceControl.Transaction t, Cell cell) throws ReflectiveOperationException {
-        if (cell.children.isEmpty()) return;
-        RunningTaskInfo app = topApp(cell);
-        int color = app.taskDescription == null ? Color.BLACK : app.taskDescription.getBackgroundColor();
-        SurfaceControl.Builder builder = new SurfaceControl.Builder().setName("QuadSplitBackground").setParent(cell.leash);
-        Reflect.method(builder.getClass(), "setColorLayer").invoke(builder);
-        SurfaceControl layer = builder.build();
-        backgrounds.add(layer);
-        Reflect.method(t.getClass(), "setColor", SurfaceControl.class, float[].class)
-                .invoke(t, layer, Color.valueOf(color).getComponents());
-        t.setLayer(layer, -1).setVisibility(layer, true);
-    }
-
-    private void removeBackgrounds() {
-        if (backgrounds.isEmpty()) return;
-        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
-            for (SurfaceControl layer : backgrounds) t.reparent(layer, null);
-            t.apply();
-        }
-        backgrounds.forEach(SurfaceControl::release);
-        backgrounds.clear();
     }
 
     @Override
-    public void onDrag(float dx, float dy) {
-        if (!dragging) return;
-        split = new PointF(clamp(dragStart.x + dx / rootBounds.width()), clamp(dragStart.y + dy / rootBounds.height()));
-        layout = new Layout(rootBounds, used.size(), dp(GAP_DP), split);
+    public void onArranged(List<Cell> next, PointF split, boolean mirrored) {
         try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
-            showLayout(t);
-            if (vertical != null) vertical.move(t, layout.vertical);
-            if (horizontal != null) horizontal.move(t, layout.horizontal);
+            WindowContainerTransaction wct = new WindowContainerTransaction();
+            arrange(wct, next, split, mirrored);
+            board.show(t);
             t.apply();
+            resizes.add(startTransition.invoke(transitions, TRANSIT_CHANGE, wct, transitionHandler));
+            boolean wide = Layout.isWide(rootBounds);
+            context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
+                    .putFloat("x" + next.size(), mirrored && wide ? 1 - split.x : split.x)
+                    .putFloat("y" + next.size(), mirrored && !wide ? 1 - split.y : split.y).apply();
+        } catch (Throwable e) {
+            log("Cannot resize", e);
+        }
+    }
+
+    /** The surfaces are in place already, only the veils still have to go. */
+    private void finishResize(SurfaceControl.Transaction start, Object callback) {
+        try {
+            board.show(start);
+            board.onResized(start);
+            handler.post(this::liftAgain);
         } catch (ReflectiveOperationException e) {
-            log("Cannot preview the new sizes", e);
+            log("Cannot show the new sizes", e);
+        }
+        start.apply();
+        finish(callback);
+    }
+
+    private void liftAgain() {
+        try {
+            if (!used.isEmpty()) keyboard.onResized();
+        } catch (ReflectiveOperationException e) {
+            log("Cannot move up for the keyboard", e);
         }
     }
 
-    @Override
-    public void onDragEnd() {
-        if (!dragging) return;
-        dragging = false;
-        split = new PointF(snap(split.x), snap(split.y));
-        handler.post(() -> {
-            if (used.isEmpty() || dragging) return;
+    private static void finish(Object callback) {
+        try {
+            Reflect.method(callback.getClass(), "onTransitionFinished", WindowContainerTransaction.class)
+                    .invoke(callback, (Object) null);
+        } catch (ReflectiveOperationException e) {
+            log("Cannot finish the transition", e);
+        }
+    }
+
+    /** The stock animations would slide a closing app across its neighbours: let it fade in its cell instead. */
+    private boolean closesApp(TransitionInfo info) throws ReflectiveOperationException {
+        boolean closes = false;
+        for (TransitionInfo.Change change : info.getChanges()) {
+            RunningTaskInfo task = change.getTaskInfo();
+            if (task == null || !isCellApp(task) && cellOf(task.taskId) == null) return false;
+            if (!isClosing(change) && change.getMode() != TRANSIT_CHANGE) return false;
+            closes |= isClosing(change);
+        }
+        return closes;
+    }
+
+    private static boolean isClosing(TransitionInfo.Change change) {
+        return change.getMode() == TRANSIT_CLOSE || change.getMode() == TRANSIT_TO_BACK;
+    }
+
+    private void fadeOut(Object transition, TransitionInfo info, SurfaceControl.Transaction start, Object callback) {
+        start.apply();
+        List<SurfaceControl> leashes = info.getChanges().stream()
+                .filter(c -> isClosing(c) && c.getTaskInfo() != null && cellOf(c.getTaskInfo().taskId) == null)
+                .map(TransitionInfo.Change::getLeash).toList();
+        ValueAnimator fade = ValueAnimator.ofFloat(1, 0).setDuration(FADE_MS);
+        fade.addUpdateListener(a -> {
             try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
-                WindowContainerTransaction wct = new WindowContainerTransaction();
-                place(wct);
-                showLayout(t);
+                for (SurfaceControl leash : leashes) t.setAlpha(leash, (float) a.getAnimatedValue());
                 t.apply();
-                startTransition.invoke(transitions, TRANSIT_CHANGE, wct, resizeHandler);
-            } catch (Throwable e) {
-                log("Cannot resize", e);
             }
         });
+        fade.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (fades.remove(transition) == null) {
+                    scheduleSettle();
+                    return;
+                }
+                finish(callback);
+                if (SystemClock.uptimeMillis() < startedAt + START_SETTLE_MS) scheduleSettle();
+                else settle();
+            }
+        });
+        fades.put(transition, fade);
+        fade.start();
     }
 
-    private void showLayout(SurfaceControl.Transaction t) throws ReflectiveOperationException {
-        Method crop = Reflect.method(t.getClass(), "setWindowCrop", SurfaceControl.class, int.class, int.class);
-        for (int i = 0; i < used.size(); i++) {
-            Rect rect = layout.cells[i];
-            t.setPosition(used.get(i).leash, rect.left - rootBounds.left, rect.top - rootBounds.top);
-            crop.invoke(t, used.get(i).leash, rect.width(), rect.height());
+    private void onResizeSkipped() throws ReflectiveOperationException {
+        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
+            board.onResized(t);
+            t.apply();
         }
     }
 
-    private static float clamp(float share) {
-        return Math.max(MIN_SHARE, Math.min(1 - MIN_SHARE, share));
+    private Cell typedIn() throws ReflectiveOperationException {
+        Object target = Reflect.method(organizer.getClass(), "getImeLayeringTarget", int.class)
+                .invoke(organizer, Display.DEFAULT_DISPLAY);
+        for (Cell cell : used) if (target != null && cell.contains(target)) return cell;
+        return null;
     }
 
-    private static float snap(float share) {
-        for (float s : SNAP_SHARES) if (Math.abs(share - s) < SNAP_RANGE) return s;
-        return share;
+    @Override
+    public int maxLift() throws ReflectiveOperationException {
+        Cell cell = isVisible() ? typedIn() : null;
+        return cell == null ? -1 : board.layout().maxLift(used.indexOf(cell));
     }
 
-    /** The drag already showed the new sizes, so there is nothing left to animate. */
-    private void finishResize(SurfaceControl.Transaction start, Object callback) throws ReflectiveOperationException {
-        if (!used.isEmpty()) showLayout(start);
-        start.apply();
-        if (!dragging) removeBackgrounds();
-        Reflect.method(callback.getClass(), "onTransitionFinished", WindowContainerTransaction.class)
-                .invoke(callback, (Object) null);
+    @Override
+    public void setIgnoreKeyboard(boolean ignore) {
+        if (ignore == ignoringKeyboard || root == null || used.isEmpty() || ignore && !isVisible()) return;
+        ignoringKeyboard = ignore;
+        WindowContainerTransaction wct = new WindowContainerTransaction();
+        wct.setExcludeImeInsets(root, ignore);
+        apply(wct);
+    }
+
+    /** The configuration stays the same, so that the apps only move and do not lay out again. */
+    @Override
+    public void setLiftTarget(int lift) throws ReflectiveOperationException {
+        WindowContainerTransaction wct = new WindowContainerTransaction();
+        for (int i = 0; i < used.size(); i++) {
+            Rect bounds = new Rect(board.layout().cells[i]);
+            if (board.layout().isInRow(i)) bounds.offset(0, lift);
+            Configuration now = Reflect.get(used.get(i).info, "configuration");
+            wct.setBounds(used.get(i).token, bounds);
+            wct.setScreenSizeDp(used.get(i).token, lift == 0 ? 0 : now.screenWidthDp, lift == 0 ? 0 : now.screenHeightDp);
+        }
+        apply(wct);
+    }
+
+    @Override
+    public void onLift(int lift, float shade) throws ReflectiveOperationException {
+        board.setLift(lift, shade, typedIn());
+    }
+
+    @Override
+    public void onTyping(boolean typing) {
+        board.setTyping(typing);
+    }
+
+    private void apply(WindowContainerTransaction wct) {
+        try {
+            Reflect.method(organizer.getClass(), "applyTransaction", WindowContainerTransaction.class)
+                    .invoke(organizer, wct);
+        } catch (ReflectiveOperationException e) {
+            log("Cannot move the cells", e);
+        }
     }
 
     private static Bundle launchOptions(Cell cell) throws ReflectiveOperationException {
@@ -452,34 +530,34 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     /** Closes the gaps left by apps that are gone, or leaves split screen when one app is left. */
     private void settle() {
         handler.removeCallbacks(settle);
-        if (used.isEmpty()) return;
-        List<Cell> filled = cells.stream().filter(c -> !c.children.isEmpty()).toList();
+        if (used.isEmpty() || used.stream().noneMatch(c -> c.children.isEmpty())
+                && cells.stream().allMatch(c -> c.children.isEmpty() || used.contains(c))) return;
+        board.endAnimation();
+        List<Cell> filled = Stream.concat(used.stream(), cells.stream().filter(c -> !used.contains(c)))
+                .filter(c -> !c.children.isEmpty()).toList();
         if (filled.equals(used)) return;
         try {
             if (filled.size() < 2) {
-                leave(filled.isEmpty() ? -1 : topApp(filled.get(0)).taskId);
+                leave(filled.isEmpty() ? -1 : filled.get(0).app().taskId);
                 return;
             }
-            WindowContainerTransaction wct = new WindowContainerTransaction();
-            arrange(wct, filled);
-            startTransition.invoke(transitions, TRANSIT_CHANGE, wct, null);
+            board.fill(filled);
         } catch (Throwable t) {
             log("Cannot rearrange", t);
         }
     }
 
-    private static RunningTaskInfo topApp(Cell cell) throws ReflectiveOperationException {
-        RunningTaskInfo last = null;
-        for (RunningTaskInfo app : cell.children.values()) {
-            if (Reflect.<Boolean>get(app, "isVisible")) return app;
-            last = app;
+    private void leaveWith(int taskId) {
+        try {
+            if (isInGrid(taskId)) leave(taskId);
+        } catch (Throwable t) {
+            log("Cannot go fullscreen", t);
         }
-        return last;
     }
 
     /** Hands every app back to the system. The kept one stays in front if split screen was. */
     private void leave(int keptTaskId) throws ReflectiveOperationException {
-        boolean visible = rootInfo != null && (boolean) Reflect.get(rootInfo, "isVisible");
+        boolean visible = isVisible();
         WindowContainerTransaction wct = new WindowContainerTransaction();
         RunningTaskInfo kept = null;
         for (Cell cell : cells) {
@@ -490,9 +568,8 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
         }
         if (kept != null) wct.reparent(token(kept), null, visible);
         for (Cell cell : used) wct.clearAdjacentRoots(cell.token);
-        used = new ArrayList<>();
-        releaseDividers();
-        removeBackgrounds();
+        clear();
+        wct.setExcludeImeInsets(root, false);
         wct.reorder(root, false);
         startTransition.invoke(transitions, TRANSIT_CHANGE, wct, null);
         log("Leave, kept task " + keptTaskId, null);
@@ -501,14 +578,36 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private void onRootChanged(RunningTaskInfo info) throws ReflectiveOperationException {
         Rect old = new Rect(rootBounds);
         updateRoot(info);
-        if (used.isEmpty() || old.equals(rootBounds)) return;
-        if (Reflect.<Configuration>get(info, "configuration").smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) {
+        if (old.equals(rootBounds)) return;
+        boolean unfolded = Reflect.<Configuration>get(info, "configuration").smallestScreenWidthDp >= MainHook.MIN_WIDTH_DP;
+        if (used.isEmpty()) {
+            if (unfolded && folded != null) reopen();
+            return;
+        }
+        if (!unfolded) {
+            int[] tasks = new int[used.size()];
+            for (int i = 0; i < tasks.length; i++) tasks[i] = used.get(i).children.isEmpty() ? -1 : used.get(i).app().taskId;
+            Folded grid = new Folded(Arrays.stream(tasks).filter(id -> id != -1).toArray(), board.split(), board.mirrored());
+            boolean visible = isVisible();
             leave(focusedChild());
+            if (visible) folded = grid;
             return;
         }
         WindowContainerTransaction wct = new WindowContainerTransaction();
-        arrange(wct, used);
+        arrange(wct, used, board.split(), board.mirrored());
         startTransition.invoke(transitions, TRANSIT_CHANGE, wct, null);
+        onResizeSkipped();
+        scheduleSettle();
+    }
+
+    /** Brings the grid back after unfolding, unless something else was opened meanwhile. */
+    private void reopen() throws ReflectiveOperationException {
+        Folded grid = folded;
+        folded = null;
+        RunningTaskInfo focused = Reflect.get(organizer, "mLastFocusedTaskInfo");
+        if (focused == null || grid.tasks.length < 2
+                || Arrays.stream(grid.tasks).noneMatch(id -> id == focused.taskId)) return;
+        start(grid.tasks, grid.split, grid.mirrored);
     }
 
     private int focusedChild() throws ReflectiveOperationException {
@@ -526,9 +625,10 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private void updateRoot(RunningTaskInfo info) throws ReflectiveOperationException {
         rootInfo = info;
         rootBounds = bounds(info);
+        board.setRoot(rootLeash, rootBounds);
     }
 
-    private static Rect bounds(RunningTaskInfo info) throws ReflectiveOperationException {
+    static Rect bounds(RunningTaskInfo info) throws ReflectiveOperationException {
         Object window = Reflect.field(Configuration.class, "windowConfiguration")
                 .get(Reflect.get(info, "configuration"));
         return new Rect(Reflect.<Rect>call(window, "getBounds"));
@@ -537,9 +637,11 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private void onAppeared(RunningTaskInfo info, SurfaceControl leash) throws ReflectiveOperationException {
         Cell cell = cellOf(info.taskId);
         if (cell != null) {
+            cell.info = info;
             cell.leash = leash;
         } else if (rootInfo != null && rootInfo.taskId == info.taskId) {
             rootLeash = leash;
+            board.setRoot(rootLeash, rootBounds);
         } else {
             leashes.put(info.taskId, leash);
             track(info);
@@ -547,8 +649,13 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     }
 
     private void onInfoChanged(RunningTaskInfo info) throws ReflectiveOperationException {
+        Cell cell = cellOf(info.taskId);
         if (rootInfo != null && rootInfo.taskId == info.taskId) onRootChanged(info);
-        else if (cellOf(info.taskId) == null) track(info);
+        else if (cell != null) cell.info = info;
+        else {
+            track(info);
+            updateCaption("onTaskInfoChanged", info);
+        }
     }
 
     /** An app can move from one cell to another without a vanish callback. */
@@ -557,29 +664,46 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
         for (Cell cell : cells) if (cell != parent && cell.children.remove(info.taskId) != null) scheduleSettle();
         if (parent == null) return;
         parent.children.put(info.taskId, info);
+        if (!Reflect.<Boolean>get(info, "supportsMultiWindowWithoutConstraints")) {
+            handler.post(() -> leaveWith(info.taskId));
+        }
         if (!used.contains(parent)) scheduleSettle();
     }
 
-    private void onVanished(int taskId) {
+    /** The stock listeners pass this on as well, it keeps the app handles in the middle. */
+    private void updateCaption(String event, RunningTaskInfo app) throws ReflectiveOperationException {
+        if (captions != null) Reflect.method(captions.getClass(), event, RunningTaskInfo.class).invoke(captions, app);
+    }
+
+    private void onVanished(RunningTaskInfo info) throws ReflectiveOperationException {
+        int taskId = info.taskId;
         if (cellOf(taskId) != null || rootInfo != null && rootInfo.taskId == taskId) {
+            clear();
             root = null;
             rootInfo = null;
             cells.clear();
-            used = new ArrayList<>();
-            releaseDividers();
-            removeBackgrounds();
             leashes.clear();
             return;
         }
         leashes.remove(taskId);
         for (Cell cell : cells) if (cell.children.remove(taskId) != null) scheduleSettle();
+        updateCaption("onTaskVanished", info);
     }
 
-    /** Back on the last screen of an app: send that app to the background. */
-    private void onBack(RunningTaskInfo info) throws ReflectiveOperationException {
+    @Override
+    public void onDismissed(List<Cell> gone) {
+        try {
+            sendAway(gone.stream().flatMap(c -> c.children.values().stream()).toList());
+        } catch (ReflectiveOperationException e) {
+            log("Cannot send the apps away", e);
+        }
+    }
+
+    /** Back on the last screen of an app, or a line dragged to the edge: send the apps to the background. */
+    private void sendAway(List<RunningTaskInfo> apps) throws ReflectiveOperationException {
         WindowContainerTransaction wct = new WindowContainerTransaction();
-        wct.reparent(token(info), null, false);
-        startTransition.invoke(transitions, TRANSIT_CHANGE, wct, null);
+        for (RunningTaskInfo app : apps) wct.reparent(token(app), null, false);
+        closes.add(startTransition.invoke(transitions, TRANSIT_CHANGE, wct, transitionHandler));
     }
 
     @Override
@@ -588,21 +712,31 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
             switch (method.getName()) {
                 case "onTaskAppeared" -> onAppeared((RunningTaskInfo) args[0], (SurfaceControl) args[1]);
                 case "onTaskInfoChanged" -> onInfoChanged((RunningTaskInfo) args[0]);
-                case "onTaskVanished" -> onVanished(((RunningTaskInfo) args[0]).taskId);
-                case "onBackOnTaskRoot" -> onBack((RunningTaskInfo) args[0]);
+                case "onTaskVanished" -> onVanished((RunningTaskInfo) args[0]);
+                case "onBackOnTaskRoot" -> sendAway(List.of((RunningTaskInfo) args[0]));
                 case "attachChildSurfaceToTask" ->
-                        ((SurfaceControl.Builder) args[1]).setParent(leashOf((int) args[0]));
+                        ((SurfaceControl.Builder) args[1]).setParent(parentOf((int) args[0]));
                 case "reparentChildSurfaceToTask" ->
-                        ((SurfaceControl.Transaction) args[1]).reparent((SurfaceControl) args[2], leashOf((int) args[0]));
+                        ((SurfaceControl.Transaction) args[1]).reparent((SurfaceControl) args[2], parentOf((int) args[0]));
                 case "onTransitionStateChanged" -> {
                     if ((int) args[1] == Display.DEFAULT_DISPLAY) onRecentsState((int) args[0]);
                 }
                 case "startAnimation" -> {
-                    finishResize((SurfaceControl.Transaction) args[2], args[4]);
+                    TransitionInfo info = (TransitionInfo) args[1];
+                    if (resizes.remove(args[0])) {
+                        finishResize((SurfaceControl.Transaction) args[2], args[4]);
+                    } else if (closes.remove(args[0]) || closesApp(info)) {
+                        fadeOut(args[0], info, (SurfaceControl.Transaction) args[2], args[4]);
+                    } else {
+                        return false;
+                    }
                     return true;
                 }
                 case "onTransitionConsumed" -> {
-                    if (!dragging) removeBackgrounds();
+                    closes.remove(args[0]);
+                    if (resizes.remove(args[0])) onResizeSkipped();
+                    ValueAnimator fade = fades.remove(args[0]);
+                    if (fade != null) fade.cancel();
                 }
                 case "onNewTaskListenerDetected" -> { return true; }
                 case "equals" -> { return proxy == args[0]; }
@@ -620,24 +754,26 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
 
     private void dump(String prefix, PrintWriter out) {
         out.println(prefix + "QuadSplit bounds=" + rootBounds + " used=" + used.size());
-        for (Cell cell : cells) out.println(prefix + "  cell task=" + cell.taskId + " apps=" + cell.children.keySet());
+        for (Cell cell : cells) out.println(prefix + "  cell task=" + cell.info.taskId + " apps=" + cell.children.keySet());
     }
 
-    private SurfaceControl leashOf(int taskId) {
+    @Override
+    public SurfaceControl leashOf(int taskId) {
         Cell cell = cellOf(taskId);
-        return cell != null ? cell.leash : leashes.getOrDefault(taskId, rootLeash);
+        return cell != null ? cell.leash : leashes.get(taskId);
+    }
+
+    private SurfaceControl parentOf(int taskId) {
+        SurfaceControl leash = leashOf(taskId);
+        return leash == null ? rootLeash : leash;
     }
 
     private Cell cellOf(int taskId) {
-        for (Cell cell : cells) if (cell.taskId == taskId) return cell;
+        for (Cell cell : cells) if (cell.info.taskId == taskId) return cell;
         return null;
     }
 
     private static WindowContainerToken token(RunningTaskInfo info) throws ReflectiveOperationException {
         return Reflect.get(info, "token");
-    }
-
-    private int dp(int value) {
-        return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 }

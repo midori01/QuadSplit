@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.util.Log;
+import android.view.Display;
 
 import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
@@ -27,6 +28,12 @@ public final class MainHook extends XposedModule {
 
     static void log(String message, Throwable t) {
         module.log(t == null ? Log.INFO : Log.WARN, TAG, message, t);
+    }
+
+    /** The grid is for the unfolded built-in screen only. */
+    static boolean fits(Context context) {
+        return context.getResources().getConfiguration().smallestScreenWidthDp >= MIN_WIDTH_DP
+                && context.getDisplay().getDisplayId() == Display.DEFAULT_DISPLAY;
     }
 
     static Resources strings(Context context) {

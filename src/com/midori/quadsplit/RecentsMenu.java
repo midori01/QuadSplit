@@ -4,9 +4,11 @@ import static com.midori.quadsplit.MainHook.log;
 
 import android.app.Application;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -18,10 +20,14 @@ import android.widget.TextView;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.stream.Collectors;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -163,8 +169,7 @@ final class RecentsMenu {
 
     private List<?> withItem(List<?> shortcuts, Object taskView, Object container, Class<?> split)
             throws ReflectiveOperationException {
-        Context context = ((View) taskView).getContext();
-        if (context.getResources().getConfiguration().smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) return shortcuts;
+        if (!MainHook.fits(((View) taskView).getContext())) return shortcuts;
         int index = -1;
         for (int i = 0; i < shortcuts.size(); i++) if (split.isInstance(shortcuts.get(i))) index = i;
         if (index < 0) return shortcuts;
@@ -180,7 +185,8 @@ final class RecentsMenu {
     private void begin(Object target, Object card) throws ReflectiveOperationException {
         end();
         ViewGroup recents = Reflect.call(target, "getOverviewPanel");
-        selection = new Selection(recents, MainHook.strings(recents.getContext()), tasks -> launch(target, recents, tasks),
+        selection = new Selection(recents, MainHook.strings(recents.getContext()), () -> lastTasks(recents),
+                tasks -> launch(target, recents, tasks),
                 this::end);
         selection.toggle((ViewGroup) card);
     }
@@ -192,8 +198,65 @@ final class RecentsMenu {
         old.close();
     }
 
+    /** Every task in Recents that can be split, with the app it belongs to. */
+    private static Map<Integer, String> apps(View recents) throws ReflectiveOperationException {
+        Map<Integer, String> apps = new LinkedHashMap<>();
+        Method cardAt = Reflect.method(recents.getClass(), "getTaskViewAt", int.class);
+        for (int i = 0; i < Reflect.<Integer>call(recents, "getTaskViewCount"); i++) {
+            Object card = cardAt.invoke(recents, i);
+            if (card == null) continue;
+            for (Object container : Reflect.<List<?>>call(card, "getTaskContainers")) {
+                Object task = Reflect.call(container, "getTask");
+                Object key = Reflect.get(task, "key");
+                ComponentName app = Reflect.call(key, "getComponent");
+                if (app == null || !Reflect.<Boolean>get(task, "isDockable")) continue;
+                apps.put(Reflect.get(key, "id"), Reflect.get(key, "userId") + "/" + app.flattenToShortString());
+            }
+        }
+        return apps;
+    }
+
+    private static SharedPreferences preferences(View recents) {
+        return recents.getContext().getSharedPreferences("quadsplit", Context.MODE_PRIVATE);
+    }
+
+    /** The apps of the last grid if all are still there: the same tasks, or else others of the same apps. */
+    private static int[] lastTasks(View recents) {
+        try {
+            Map<Integer, String> apps = apps(recents);
+            List<Integer> tasks = new ArrayList<>();
+            for (String saved : preferences(recents).getString("tasks", "").split(" ")) {
+                int colon = saved.indexOf(':');
+                if (colon < 0) return null;
+                int id = Integer.parseInt(saved.substring(0, colon));
+                String app = saved.substring(colon + 1);
+                Integer task = app.equals(apps.get(id)) ? Integer.valueOf(id) : apps.entrySet().stream()
+                        .filter(e -> e.getValue().equals(app)).map(Map.Entry::getKey).findFirst().orElse(null);
+                if (task == null) return null;
+                apps.remove(task);
+                tasks.add(task);
+            }
+            return tasks.stream().mapToInt(id -> id).toArray();
+        } catch (ReflectiveOperationException e) {
+            log("Cannot offer the last apps", e);
+            return null;
+        }
+    }
+
+    private static void remember(View recents, int[] tasks) {
+        try {
+            Map<Integer, String> apps = apps(recents);
+            if (!Arrays.stream(tasks).allMatch(apps::containsKey)) return;
+            preferences(recents).edit().remove("last").putString("tasks", Arrays.stream(tasks)
+                    .mapToObj(id -> id + ":" + apps.get(id)).collect(Collectors.joining(" "))).apply();
+        } catch (ReflectiveOperationException e) {
+            log("Cannot remember the apps", e);
+        }
+    }
+
     /** Leaves Recents the way the stock freeform item does, then asks SystemUI to show the apps. */
     private void launch(Object target, View recents, int[] tasks) {
+        remember(recents, tasks);
         end();
         Runnable send = () -> recents.getContext().sendBroadcast(new Intent(MainHook.ACTION_START)
                 .setPackage("com.android.systemui")

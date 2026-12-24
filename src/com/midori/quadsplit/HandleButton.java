@@ -15,14 +15,17 @@ import android.view.View;
 import android.widget.ImageButton;
 
 import java.lang.reflect.Method;
+import java.util.function.IntPredicate;
 
 import io.github.libxposed.api.XposedInterface;
 
 /** Runs in SystemUI: offers the grid in the stock menu under an app's handle, on the unused desktop button. */
 final class HandleButton {
+    private static final int DISABLED_ALPHA = 97;
+
     private HandleButton() {}
 
-    static void install(XposedInterface xposed, ClassLoader loader) throws ReflectiveOperationException {
+    static void install(XposedInterface xposed, ClassLoader loader, IntPredicate inGrid) throws ReflectiveOperationException {
         for (Method m : loader.loadClass("com.android.wm.shell.windowdecor.HandleMenu").getDeclaredMethods()) {
             if (m.getName().equals("show")) xposed.deoptimize(m);
         }
@@ -30,7 +33,7 @@ final class HandleButton {
         xposed.hook(Reflect.method(pill, "bind", RunningTaskInfo.class, boolean.class)).intercept(chain -> {
             Object result = chain.proceed();
             try {
-                show((View) chain.getThisObject(), (RunningTaskInfo) chain.getArg(0));
+                show((View) chain.getThisObject(), (RunningTaskInfo) chain.getArg(0), inGrid);
             } catch (Throwable t) {
                 log("Cannot add the handle menu button", t);
             }
@@ -38,12 +41,16 @@ final class HandleButton {
         });
     }
 
-    private static void show(View pill, RunningTaskInfo app) throws ReflectiveOperationException {
+    private static void show(View pill, RunningTaskInfo app, IntPredicate inGrid) throws ReflectiveOperationException {
         ImageButton button = Reflect.get(pill, "desktopBtn");
         ImageButton split = Reflect.get(pill, "splitscreenBtn");
         Context context = pill.getContext();
         if (button.getVisibility() == View.VISIBLE || split.getVisibility() != View.VISIBLE
-                || context.getResources().getConfiguration().smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) return;
+                || !MainHook.fits(context)) return;
+        if (inGrid.test(app.taskId)) {
+            split.setEnabled(false);
+            split.setImageAlpha(DISABLED_ALPHA);
+        }
         String label = MainHook.strings(context).getString(R.string.menu_item);
         button.setImageDrawable(new GridIcon(split.getDrawable().getIntrinsicWidth()));
         button.setAccessibilityDelegate(null);
