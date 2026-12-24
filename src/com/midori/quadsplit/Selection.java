@@ -78,6 +78,7 @@ final class Selection {
         place.topMargin = recents.getRootWindowInsets()
                 .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top;
         content.addView(bar, place);
+        refresh();
     }
 
     void toggle(ViewGroup card) throws ReflectiveOperationException {
