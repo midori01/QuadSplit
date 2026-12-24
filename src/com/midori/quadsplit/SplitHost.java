@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Point;
 import android.graphics.PointF;
 import android.graphics.Rect;
 import android.os.Bundle;
@@ -92,6 +93,7 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     /** The coordinator is given only after a hot reload, when SystemUI already has one. */
     SplitHost(XposedInterface xposed, ClassLoader loader, Object existing) throws ReflectiveOperationException {
         this.loader = loader;
+        hookHandleMenu(xposed);
         if (existing != null) {
             attach(existing);
             return;
@@ -110,6 +112,47 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
                 return result;
             });
         }
+    }
+
+    /** The stock menu under an app's handle knows only the two stock split screen halves. */
+    private void hookHandleMenu(XposedInterface xposed) throws ReflectiveOperationException {
+        Class<?> menu = loader.loadClass("com.android.wm.shell.windowdecor.HandleMenu");
+        xposed.deoptimize(Reflect.method(menu, "updateHandleMenuPillPositions", int.class, int.class));
+        Class<?> position = loader.loadClass("com.android.wm.shell.windowdecor.common.DesktopMenuPositionUtilityKt");
+        for (Method m : position.getDeclaredMethods()) {
+            if (!m.getName().equals("calculateMenuPosition")) continue;
+            xposed.hook(m).intercept(chain -> {
+                Point point = (Point) chain.proceed();
+                RunningTaskInfo info = (RunningTaskInfo) chain.getArg(1);
+                if (isInGrid(info.taskId)) {
+                    Rect bounds = bounds(info);
+                    int width = (int) chain.getArg(6);
+                    point.offset(bounds.left, bounds.top);
+                    point.x = Math.max(rootBounds.left, Math.min(rootBounds.right - width, point.x));
+                }
+                return point;
+            });
+        }
+        Class<?> desktop = loader.loadClass("com.android.wm.shell.desktopmode.DesktopTasksController");
+        for (Method m : desktop.getDeclaredMethods()) {
+            if (!m.getName().equals("moveToFullscreen") || m.getParameterTypes()[0] != int.class) continue;
+            xposed.hook(m).intercept(chain -> {
+                int taskId = (int) chain.getArg(0);
+                if (!isInGrid(taskId)) return chain.proceed();
+                handler.post(() -> {
+                    try {
+                        leave(taskId);
+                    } catch (Throwable t) {
+                        log("Cannot go fullscreen", t);
+                    }
+                });
+                return null;
+            });
+        }
+    }
+
+    private boolean isInGrid(int taskId) {
+        return used.stream().anyMatch(c -> c.children.containsKey(taskId));
     }
 
     Object coordinator() {
