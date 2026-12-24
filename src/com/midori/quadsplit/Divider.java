@@ -97,6 +97,10 @@ final class Divider extends View {
         t.setPosition(surface, line.left - (vertical ? touch : 0), line.top - (vertical ? 0 : touch));
     }
 
+    void setVisible(SurfaceControl.Transaction t, boolean visible) {
+        t.setVisibility(surface, visible);
+    }
+
     void release() {
         host.release();
         surfacePackage.release();

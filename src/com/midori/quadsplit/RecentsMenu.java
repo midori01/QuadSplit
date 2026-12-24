@@ -2,12 +2,14 @@ package com.midori.quadsplit;
 
 import static com.midori.quadsplit.MainHook.log;
 
+import android.app.Application;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.content.res.Resources;
+import android.content.IntentFilter;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
@@ -25,17 +27,28 @@ import io.github.libxposed.api.XposedModule;
 
 /** Runs in the launcher: adds the menu item in Recents and lets the user pick the apps. */
 final class RecentsMenu {
-    private static final int MIN_WIDTH_DP = 600;
+    private static final long PICK_TIMEOUT_MS = 3000;
     private static final String VIEWS = "com.android.quickstep.views.";
 
-    private final XposedModule module;
     private final Set<Object> items = Collections.newSetFromMap(new WeakHashMap<>());
     private final Constructor<?> newItem;
     private final Object launcherEvent;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final BroadcastReceiver receiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            int[] tasks = intent.getIntArrayExtra(MainHook.EXTRA_TASKS);
+            if (tasks == null || tasks.length != 1) return;
+            firstTask = tasks[0];
+            firstTaskAt = SystemClock.uptimeMillis();
+        }
+    };
+    private Application app;
     private Selection selection;
+    private int firstTask = -1;
+    private long firstTaskAt;
 
     RecentsMenu(XposedModule module, ClassLoader loader) throws ReflectiveOperationException {
-        this.module = module;
         Class<?> taskView = loader.loadClass(VIEWS + "TaskView");
         Class<?> taskContainer = loader.loadClass(VIEWS + "TaskContainer");
         Class<?> container = loader.loadClass(VIEWS + "RecentsViewContainer");
@@ -70,21 +83,21 @@ final class RecentsMenu {
         module.hook(label).intercept(chain -> {
             if (!items.contains(chain.getThisObject())) return chain.proceed();
             View icon = (View) chain.getArg(0);
-            icon.setBackground(new GridIcon());
-            ((TextView) chain.getArg(1)).setText(strings(icon.getContext()).getString(R.string.menu_item));
+            icon.setBackground(new GridIcon(-1));
+            ((TextView) chain.getArg(1)).setText(MainHook.strings(icon.getContext()).getString(R.string.menu_item));
             return null;
         });
         module.hook(Reflect.method(shortcut, "createAccessibilityAction", Context.class)).intercept(chain -> {
             AccessibilityAction action = (AccessibilityAction) chain.proceed();
             if (!items.contains(chain.getThisObject())) return action;
             return new AccessibilityAction(action.getId(),
-                    strings((Context) chain.getArg(0)).getString(R.string.menu_item));
+                    MainHook.strings((Context) chain.getArg(0)).getString(R.string.menu_item));
         });
         module.hook(click).intercept(chain -> {
             Object item = chain.getThisObject();
             if (!items.contains(item)) return chain.proceed();
             Reflect.call(item, "dismissTaskMenuView");
-            begin(Reflect.get(item, "mTarget"), Reflect.get(item, "mTaskContainer"));
+            begin(Reflect.get(item, "mTarget"), Reflect.call(Reflect.get(item, "mTaskContainer"), "getTaskView"));
             return null;
         });
         module.hook(pick).intercept(chain -> {
@@ -104,17 +117,54 @@ final class RecentsMenu {
                 return chain.proceed();
             });
         }
+        Class<?> state = loader.loadClass("com.android.launcher3.LauncherState");
+        Object overview = Reflect.field(state, "OVERVIEW").get(null);
+        module.hook(Reflect.method(loader.loadClass(VIEWS + "LauncherRecentsView"), "onStateTransitionComplete", state))
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    if (chain.getArg(0) == overview) beginWithFirstTask(chain.getThisObject());
+                    return result;
+                });
+        // The application exists once the current message is done.
+        handler.post(() -> {
+            try {
+                Application current = (Application) Class.forName("android.app.ActivityThread")
+                        .getMethod("currentApplication").invoke(null);
+                current.registerReceiver(receiver, new IntentFilter(MainHook.ACTION_PICK), MainHook.PERMISSION, handler,
+                        Context.RECEIVER_EXPORTED);
+                app = current;
+            } catch (Throwable t) {
+                log("Cannot listen for the handle menu", t);
+            }
+        });
         log("Ready in the launcher", null);
     }
 
+    /** Recents was opened from the menu under an app's handle: that app is the first pick. */
+    private void beginWithFirstTask(Object recents) {
+        int task = firstTask;
+        firstTask = -1;
+        if (task < 0 || SystemClock.uptimeMillis() - firstTaskAt > PICK_TIMEOUT_MS) return;
+        try {
+            Object card = Reflect.method(recents.getClass(), "getTaskViewByTaskId", int.class).invoke(recents, task);
+            if (card != null) begin(Reflect.call(recents, "getContainer"), card);
+        } catch (Throwable t) {
+            log("Cannot pick the first app", t);
+            end();
+        }
+    }
+
     boolean shutDown() {
-        return Threads.runAndWait(new Handler(Looper.getMainLooper()), this::end);
+        return Threads.runAndWait(handler, () -> {
+            end();
+            if (app != null) app.unregisterReceiver(receiver);
+        });
     }
 
     private List<?> withItem(List<?> shortcuts, Object taskView, Object container, Class<?> split)
             throws ReflectiveOperationException {
         Context context = ((View) taskView).getContext();
-        if (context.getResources().getConfiguration().smallestScreenWidthDp < MIN_WIDTH_DP) return shortcuts;
+        if (context.getResources().getConfiguration().smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) return shortcuts;
         int index = -1;
         for (int i = 0; i < shortcuts.size(); i++) if (split.isInstance(shortcuts.get(i))) index = i;
         if (index < 0) return shortcuts;
@@ -127,12 +177,12 @@ final class RecentsMenu {
         return list;
     }
 
-    private void begin(Object target, Object container) throws ReflectiveOperationException {
+    private void begin(Object target, Object card) throws ReflectiveOperationException {
         end();
         ViewGroup recents = Reflect.call(target, "getOverviewPanel");
-        selection = new Selection(recents, strings(recents.getContext()), tasks -> launch(target, recents, tasks),
+        selection = new Selection(recents, MainHook.strings(recents.getContext()), tasks -> launch(target, recents, tasks),
                 this::end);
-        selection.toggle(Reflect.call(container, "getTaskView"));
+        selection.toggle((ViewGroup) card);
     }
 
     private void end() {
@@ -171,13 +221,5 @@ final class RecentsMenu {
                 log("Cannot leave Recents", e);
             }
         };
-    }
-
-    private Resources strings(Context context) {
-        try {
-            return context.getPackageManager().getResourcesForApplication(module.getModuleApplicationInfo());
-        } catch (PackageManager.NameNotFoundException e) {
-            throw new IllegalStateException(e);
-        }
     }
 }

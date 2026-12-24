@@ -16,6 +16,7 @@ import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.SurfaceControl;
 import android.window.TaskAppearedInfo;
 import android.window.TaskCreationParams;
@@ -34,17 +35,19 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import io.github.libxposed.api.XposedInterface;
 
 /** Runs in SystemUI: owns one fullscreen root task with four cells next to the stock split screen. */
 final class SplitHost implements InvocationHandler, Divider.Listener {
+    private static final int RECENTS_NOT_RUNNING = 1;
+    private static final int RECENTS_ANIMATING = 4;
     private static final int MAX_CELLS = 4;
     private static final int WINDOWING_MODE_FULLSCREEN = 1;
     private static final int WINDOWING_MODE_MULTI_WINDOW = 6;
     private static final int TRANSIT_OPEN = 1;
     private static final int TRANSIT_CHANGE = 6;
-    private static final int MIN_WIDTH_DP = 600;
     private static final int GAP_DP = 8;
     private static final float MIN_SHARE = 0.2f;
     private static final float[] SNAP_SHARES = {1 / 3f, 1 / 2f, 2 / 3f};
@@ -72,6 +75,9 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private Method createTask;
     private Method startTransition;
     private BroadcastReceiver receiver;
+    private List<Object> recentsListeners;
+    private Object recentsListener;
+    private boolean recentsOpen;
 
     private WindowContainerToken root;
     private SurfaceControl rootLeash;
@@ -94,6 +100,7 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     SplitHost(XposedInterface xposed, ClassLoader loader, Object existing) throws ReflectiveOperationException {
         this.loader = loader;
         hookHandleMenu(xposed);
+        HandleButton.install(xposed, loader);
         if (existing != null) {
             attach(existing);
             return;
@@ -124,7 +131,7 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
             xposed.hook(m).intercept(chain -> {
                 Point point = (Point) chain.proceed();
                 RunningTaskInfo info = (RunningTaskInfo) chain.getArg(1);
-                if (isInGrid(info.taskId)) {
+                if (isInGrid(info.taskId) && !(boolean) chain.getArg(8)) {
                     Rect bounds = bounds(info);
                     int width = (int) chain.getArg(6);
                     point.offset(bounds.left, bounds.top);
@@ -197,6 +204,7 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
         return Threads.runAndWait(handler, () -> {
             context.unregisterReceiver(receiver);
             handler.removeCallbacks(settle);
+            if (recentsListeners != null) recentsListeners.remove(recentsListener);
             used = new ArrayList<>();
             releaseDividers();
             removeBackgrounds();
@@ -215,8 +223,9 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     }
 
     private void start(int[] tasks) throws ReflectiveOperationException {
-        if (context.getResources().getConfiguration().smallestScreenWidthDp < MIN_WIDTH_DP) return;
+        if (context.getResources().getConfiguration().smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) return;
         WindowContainerTransaction wct = new WindowContainerTransaction();
+        watchRecents();
         ensureRoot(wct);
         for (Cell cell : cells) {
             for (Map.Entry<Integer, RunningTaskInfo> child : cell.children.entrySet()) {
@@ -296,6 +305,32 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
         if (h != null) {
             horizontal = new Divider(context, rootLeash, h, false, cross ? v.centerX() - h.left : -1, this);
         }
+        if (recentsOpen) showDividers(false);
+    }
+
+    /** The first grid starts long after SystemUI has set up its Recents code. */
+    private void watchRecents() throws ReflectiveOperationException {
+        if (recentsListeners != null) return;
+        Object recentTasks = Reflect.<Optional<?>>get(coordinator, "mRecentTasks").orElseThrow();
+        List<Object> listeners = Reflect.get(Reflect.get(recentTasks, "mTransitionHandler"), "mStateListeners");
+        recentsListener = Proxy.newProxyInstance(loader, new Class<?>[] {
+                loader.loadClass("com.android.wm.shell.recents.RecentsTransitionStateListener")}, this);
+        listeners.add(recentsListener);
+        recentsListeners = listeners;
+    }
+
+    private void onRecentsState(int state) {
+        if (state != RECENTS_ANIMATING && state != RECENTS_NOT_RUNNING) return;
+        recentsOpen = state == RECENTS_ANIMATING;
+        showDividers(!recentsOpen);
+    }
+
+    private void showDividers(boolean visible) {
+        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
+            if (vertical != null) vertical.setVisible(t, visible);
+            if (horizontal != null) horizontal.setVisible(t, visible);
+            t.apply();
+        }
     }
 
     private void releaseDividers() {
@@ -365,7 +400,7 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
         dragging = false;
         split = new PointF(snap(split.x), snap(split.y));
         handler.post(() -> {
-            if (used.isEmpty()) return;
+            if (used.isEmpty() || dragging) return;
             try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
                 WindowContainerTransaction wct = new WindowContainerTransaction();
                 place(wct);
@@ -418,8 +453,8 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private void settle() {
         handler.removeCallbacks(settle);
         if (used.isEmpty()) return;
-        List<Cell> filled = used.stream().filter(c -> !c.children.isEmpty()).toList();
-        if (filled.size() == used.size()) return;
+        List<Cell> filled = cells.stream().filter(c -> !c.children.isEmpty()).toList();
+        if (filled.equals(used)) return;
         try {
             if (filled.size() < 2) {
                 leave(filled.isEmpty() ? -1 : topApp(filled.get(0)).taskId);
@@ -467,7 +502,7 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
         Rect old = new Rect(rootBounds);
         updateRoot(info);
         if (used.isEmpty() || old.equals(rootBounds)) return;
-        if (Reflect.<Configuration>get(info, "configuration").smallestScreenWidthDp < MIN_WIDTH_DP) {
+        if (Reflect.<Configuration>get(info, "configuration").smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) {
             leave(focusedChild());
             return;
         }
@@ -520,7 +555,9 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
     private void track(RunningTaskInfo info) throws ReflectiveOperationException {
         Cell parent = cellOf(Reflect.get(info, "parentTaskId"));
         for (Cell cell : cells) if (cell != parent && cell.children.remove(info.taskId) != null) scheduleSettle();
-        if (parent != null) parent.children.put(info.taskId, info);
+        if (parent == null) return;
+        parent.children.put(info.taskId, info);
+        if (!used.contains(parent)) scheduleSettle();
     }
 
     private void onVanished(int taskId) {
@@ -557,6 +594,9 @@ final class SplitHost implements InvocationHandler, Divider.Listener {
                         ((SurfaceControl.Builder) args[1]).setParent(leashOf((int) args[0]));
                 case "reparentChildSurfaceToTask" ->
                         ((SurfaceControl.Transaction) args[1]).reparent((SurfaceControl) args[2], leashOf((int) args[0]));
+                case "onTransitionStateChanged" -> {
+                    if ((int) args[1] == Display.DEFAULT_DISPLAY) onRecentsState((int) args[0]);
+                }
                 case "startAnimation" -> {
                     finishResize((SurfaceControl.Transaction) args[2], args[4]);
                     return true;
