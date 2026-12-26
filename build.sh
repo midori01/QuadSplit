@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Builds dist/QuadSplit-<version>.apk with native SDK tools in Termux.
+# Builds dist/QuadSplit-<version>.apk with native SDK tools. KEYSTORE selects the signing key.
 set -euo pipefail
 cd "$(dirname "$0")"
 sdk="${ANDROID_HOME:-$HOME/android-sdk}/platforms/android-37.0/android.jar"
 version="$(sed -n 's/.*versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml)"
 work=build/work
-key=build/debug.keystore
+key="${KEYSTORE:-build/debug.keystore}"
 rm -rf "$work"
 mkdir -p "$work"/{classes,stubs,dex,gen} dist
 aapt2 compile --dir res -o "$work/res.zip"
