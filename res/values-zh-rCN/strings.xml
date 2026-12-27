@@ -1,7 +1,8 @@
 <resources>
     <string name="menu_item">四分屏</string>
-    <string name="picked">已选 %1$d/%2$d，继续点其他卡片</string>
+    <string name="picked">已选 %1$d/%2$d，继续点选应用</string>
     <string name="unsupported">这个应用不支持分屏</string>
+    <string name="duplicate">这个应用已经选了</string>
     <string name="start">开始</string>
     <string name="last">上次的组合</string>
     <string name="cancel">取消</string>

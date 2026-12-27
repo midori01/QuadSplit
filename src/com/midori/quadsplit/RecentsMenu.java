@@ -3,21 +3,32 @@ package com.midori.quadsplit;
 import static com.midori.quadsplit.MainHook.log;
 
 import android.app.Application;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.LauncherActivityInfo;
+import android.content.pm.LauncherApps;
+import android.content.pm.PackageManager;
+import android.graphics.Matrix;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.UserHandle;
+import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.widget.TextView;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,15 +38,29 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
+
+import com.midori.quadsplit.Selection.App;
 
 import io.github.libxposed.api.XposedModule;
 
 /** Runs in the launcher: adds the menu item in Recents and lets the user pick the apps. */
 final class RecentsMenu {
     private static final long PICK_TIMEOUT_MS = 3000;
+    private static final int ITEM_TYPE_SHORTCUT = 6;
+    private static final int WINDOWING_MODE_MULTI_WINDOW = 6;
     private static final String VIEWS = "com.android.quickstep.views.";
 
+    private final XposedModule module;
+    private final Class<?> appPair;
+    private final Class<?> appInfo;
+    private final Class<?> workspaceItem;
+    private final Class<?> taskItem;
+    private final Class<?> groupTask;
+    private final Class<?> floatingView;
+    private final Class<?> activityContext;
     private final Set<Object> items = Collections.newSetFromMap(new WeakHashMap<>());
     private final Constructor<?> newItem;
     private final Object launcherEvent;
@@ -49,12 +74,24 @@ final class RecentsMenu {
             firstTaskAt = SystemClock.uptimeMillis();
         }
     };
+    private final GridCards cards;
     private Application app;
-    private Selection selection;
+    /** Taps on the taskbar come on a thread of their own. */
+    private volatile Selection selection;
+    private Class<?> taskbarClick;
+    private int intents;
     private int firstTask = -1;
     private long firstTaskAt;
 
     RecentsMenu(XposedModule module, ClassLoader loader) throws ReflectiveOperationException {
+        this.module = module;
+        appPair = loader.loadClass("com.android.launcher3.model.data.AppPairInfo");
+        appInfo = loader.loadClass("com.android.launcher3.model.data.AppInfo");
+        workspaceItem = loader.loadClass("com.android.launcher3.model.data.WorkspaceItemInfo");
+        taskItem = loader.loadClass("com.android.launcher3.model.data.TaskItemInfo");
+        groupTask = loader.loadClass("com.android.quickstep.util.GroupTask");
+        floatingView = loader.loadClass("com.android.launcher3.AbstractFloatingView");
+        activityContext = loader.loadClass("com.android.launcher3.views.ActivityContext");
         Class<?> taskView = loader.loadClass(VIEWS + "TaskView");
         Class<?> taskContainer = loader.loadClass(VIEWS + "TaskContainer");
         Class<?> container = loader.loadClass(VIEWS + "RecentsViewContainer");
@@ -77,6 +114,7 @@ final class RecentsMenu {
         }
         module.deoptimize(Reflect.method(taskView, "onClick"));
 
+        cards = new GridCards(module, loader, recents, () -> selection != null || firstPick() != -1);
         module.hook(shortcuts).intercept(chain -> {
             Object result = chain.proceed();
             try {
@@ -103,7 +141,8 @@ final class RecentsMenu {
             Object item = chain.getThisObject();
             if (!items.contains(item)) return chain.proceed();
             Reflect.call(item, "dismissTaskMenuView");
-            begin(Reflect.get(item, "mTarget"), Reflect.call(Reflect.get(item, "mTaskContainer"), "getTaskView"));
+            begin(Reflect.get(item, "mTarget"),
+                    Selection.app(Reflect.call(Reflect.get(item, "mTaskContainer"), "getTask")).task());
             return null;
         });
         module.hook(pick).intercept(chain -> {
@@ -131,6 +170,28 @@ final class RecentsMenu {
                     if (chain.getArg(0) == overview) beginWithFirstTask(chain.getThisObject());
                     return result;
                 });
+        // Picking can begin before the launcher gets the windows, which would then cover the card.
+        for (Method m : recents.getDeclaredMethods()) {
+            if (!m.getName().equals("onGestureAnimationEnd")) continue;
+            module.hook(m).intercept(chain -> {
+                Object result = chain.proceed();
+                View view = (View) chain.getThisObject();
+                view.post(guarded(() -> {
+                    if (selection != null && cards.isLive(view)) leaveApp(view, null);
+                }));
+                return result;
+            });
+        }
+        Class<?> position = loader.loadClass("com.android.systemui.shared.recents.utilities.PreviewPositionHelper");
+        for (Method m : position.getDeclaredMethods()) {
+            if (!m.getName().equals("updateThumbnailMatrix")) continue;
+            module.hook(m).intercept(chain -> {
+                Object result = chain.proceed();
+                fitCell(chain.getThisObject(), (Rect) chain.getArg(0), chain.getArg(1), (int) chain.getArg(2),
+                        (int) chain.getArg(3));
+                return result;
+            });
+        }
         // The application exists once the current message is done.
         handler.post(() -> {
             try {
@@ -146,23 +207,39 @@ final class RecentsMenu {
         log("Ready in the launcher", null);
     }
 
+    /** Stock Recents fills the width of the card, which shows only a magnified part of an app from a narrow cell. */
+    private static void fitCell(Object helper, Rect picture, Object data, int width, int height)
+            throws ReflectiveOperationException {
+        if (Reflect.<Integer>get(data, "windowingMode") != WINDOWING_MODE_MULTI_WINDOW || picture.isEmpty()
+                || Reflect.get(helper, "mSplitBounds") != null
+                || Reflect.<Boolean>call(helper, "isOrientationChanged")) return;
+        float scale = Math.min((float) width / picture.width(), (float) height / picture.height());
+        Matrix matrix = Reflect.get(helper, "mMatrix");
+        matrix.setScale(scale, scale);
+        matrix.postTranslate((width - scale * picture.width()) / 2, (height - scale * picture.height()) / 2);
+    }
+
+    private int firstPick() {
+        return SystemClock.uptimeMillis() - firstTaskAt > PICK_TIMEOUT_MS ? -1 : firstTask;
+    }
+
     /** Recents was opened from the menu under an app's handle: that app is the first pick. */
     private void beginWithFirstTask(Object recents) {
-        int task = firstTask;
-        firstTask = -1;
-        if (task < 0 || SystemClock.uptimeMillis() - firstTaskAt > PICK_TIMEOUT_MS) return;
+        int task = firstPick();
+        if (task == -1) return;
         try {
-            Object card = Reflect.method(recents.getClass(), "getTaskViewByTaskId", int.class).invoke(recents, task);
-            if (card != null) begin(Reflect.call(recents, "getContainer"), card);
+            begin(Reflect.call(recents, "getContainer"), task);
         } catch (Throwable t) {
             log("Cannot pick the first app", t);
             end();
         }
+        firstTask = -1;
     }
 
     boolean shutDown() {
         return Threads.runAndWait(handler, () -> {
             end();
+            cards.clear();
             if (app != null) app.unregisterReceiver(receiver);
         });
     }
@@ -182,13 +259,190 @@ final class RecentsMenu {
         return list;
     }
 
-    private void begin(Object target, Object card) throws ReflectiveOperationException {
+    private void begin(Object target, int task) throws ReflectiveOperationException {
         end();
         ViewGroup recents = Reflect.call(target, "getOverviewPanel");
-        selection = new Selection(recents, MainHook.strings(recents.getContext()), () -> lastTasks(recents),
-                tasks -> launch(target, recents, tasks),
-                this::end);
-        selection.toggle((ViewGroup) card);
+        Selection current = new Selection(target, recents, MainHook.strings(recents.getContext()),
+                () -> lastTasks(recents), apps -> {
+                    if (selection != null) launch(target, recents, apps);
+                }, () -> cancel(recents));
+        selection = current;
+        Runnable first = guarded(() -> {
+            if (selection != current) return;
+            cards.reload(recents);
+            View card = current.cardOf(task);
+            if (card != null) current.toggle((ViewGroup) card);
+        });
+        if (cards.isLive(recents)) leaveApp(recents, first);
+        else first.run();
+        try {
+            watchTaskbar(target, recents);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            log("Cannot pick from the taskbar", e);
+        }
+    }
+
+    /** The taskbar, the app drawer opened from it and the search there share one click listener. */
+    private void watchTaskbar(Object target, View recents) throws ReflectiveOperationException {
+        if (taskbarClick != null) return;
+        Object controllers = Reflect.get(Reflect.get(Reflect.call(target, "getTaskbarInteractor"),
+                "taskbarUIController"), "mControllers");
+        Class<?> type = Reflect.call(Reflect.get(controllers, "taskbarActivityContext"), "getItemOnClickListener")
+                .getClass();
+        Field owner = Arrays.stream(type.getDeclaredFields())
+                .filter(f -> activityContext.isAssignableFrom(f.getType())).findFirst().orElseThrow();
+        owner.setAccessible(true);
+        module.hook(Reflect.method(type, "onClick", View.class)).intercept(chain -> {
+            Selection current = selection;
+            View icon = (View) chain.getArg(0);
+            List<?> tapped = current == null ? List.of()
+                    : apps(icon.getTag(), owner.get(chain.getThisObject()));
+            if (tapped.isEmpty() || icon.getDisplay() != null
+                    && icon.getDisplay().getDisplayId() != Display.DEFAULT_DISPLAY) return chain.proceed();
+            int[] from = Selection.center(icon);
+            Reflect.method(floatingView, "closeAllOpenViews", activityContext)
+                    .invoke(null, owner.get(chain.getThisObject()));
+            handler.post(() -> {
+                if (selection != current) return;
+                try {
+                    pick(tapped, from);
+                } catch (ReflectiveOperationException | RuntimeException e) {
+                    log("Cannot pick the app", e);
+                }
+            });
+            return null;
+        });
+        taskbarClick = type;
+    }
+
+    /** The apps behind an icon in the taskbar or the app drawer, none for a folder or a search action. */
+    private List<?> apps(Object tag, Object taskbar) throws ReflectiveOperationException {
+        if (taskItem.isInstance(tag)) {
+            Object running = Reflect.get(Reflect.get(taskbar, "mControllers"), "taskbarRecentAppsController");
+            Object task = Reflect.method(running.getClass(), "getRunningTaskWithId", int.class)
+                    .invoke(running, Reflect.<Integer>get(tag, "taskId"));
+            if (task != null) return List.of(task);
+        }
+        if (groupTask.isInstance(tag)) return Reflect.call(tag, "getTasks");
+        if (appPair.isInstance(tag)) return Reflect.call(tag, "getContents");
+        return isItem(tag) ? List.of(tag) : List.of();
+    }
+
+    private boolean isItem(Object tag) {
+        return appInfo.isInstance(tag) || workspaceItem.isInstance(tag);
+    }
+
+    /** Takes the tasks the apps already have, as the stock split screen does, or else starts the apps. */
+    private void pick(List<?> apps, int[] from) throws ReflectiveOperationException {
+        Selection current = selection;
+        View recents = current.recents;
+        Context context = recents.getContext();
+        if (!current.hasRoomFor(apps.size())) return;
+        if (!isItem(apps.get(0))) {
+            for (Object task : apps) addTask(current, task, icon(context, task), from);
+            return;
+        }
+        List<Object> targets = new ArrayList<>();
+        for (Object app : apps) {
+            if (Reflect.<Boolean>call(app, "isDisabled") || Reflect.<Boolean>call(app, "isNonResizeable")
+                    || Reflect.<Boolean>call(app, "isArchived") || Reflect.<Integer>call(app, "getProgressLevel") < 100) {
+                current.reject(R.string.unsupported);
+                return;
+            }
+            targets.add(Reflect.call(app, "getResolvedTargetInfo"));
+        }
+        Set<Integer> picked = current.tasks();
+        Predicate<Object> free = group -> {
+            try {
+                for (Object task : Reflect.<List<?>>call(group, "getTasks")) {
+                    if (picked.contains(Selection.app(task).task())) return false;
+                }
+                return true;
+            } catch (ReflectiveOperationException e) {
+                return false;
+            }
+        };
+        Consumer<Object[]> found = tasks -> {
+            try {
+                // Other apps can have been picked during the search.
+                if (selection != current || !current.hasRoomFor(apps.size())) return;
+                for (int i = 0; i < apps.size() && selection == current; i++) {
+                    Object app = apps.get(i);
+                    Object task = i < tasks.length && !isShortcut(app) ? tasks[i] : null;
+                    Drawable icon = (Drawable) Reflect.method(app.getClass(), "newIcon", int.class, Context.class)
+                            .invoke(app, 0, context);
+                    if (task == null) addIntent(current, app, icon, from);
+                    else addTask(current, task, icon, from);
+                }
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                log("Cannot pick the app", e);
+            }
+        };
+        Object stock = Reflect.call(recents, "getSplitSelectController");
+        Reflect.method(stock.getClass(), "findLastActiveTasksAndRunCallback", Predicate.class, List.class,
+                boolean.class, Consumer.class).invoke(stock, free, targets, false, found);
+    }
+
+    private static boolean isShortcut(Object item) throws ReflectiveOperationException {
+        return Reflect.<Integer>get(item, "itemType") == ITEM_TYPE_SHORTCUT;
+    }
+
+    private static void addTask(Selection selection, Object task, Drawable icon, int[] from)
+            throws ReflectiveOperationException {
+        if (!Reflect.<Boolean>get(task, "isDockable")) {
+            selection.reject(R.string.unsupported);
+            return;
+        }
+        App app = Selection.app(task);
+        selection.add(app, icon, Reflect.get(task, "title"), selection.cardOf(app.task()), from);
+    }
+
+    private void addIntent(Selection selection, Object item, Drawable icon, int[] from)
+            throws ReflectiveOperationException {
+        Context context = selection.recents.getContext();
+        UserHandle user = Reflect.get(item, "user");
+        String name = null;
+        PendingIntent start;
+        if (isShortcut(item)) {
+            start = context.getSystemService(LauncherApps.class).getShortcutIntent(
+                    Reflect.call(item, "getTargetPackage"), Reflect.call(item, "getDeepShortcutId"), null, user);
+        } else {
+            name = Selection.name(Reflect.<Integer>call(user, "getIdentifier"), Reflect.call(item, "getTargetComponent"));
+            boolean again = name != null && selection.has(name);
+            if (again && !Reflect.<Boolean>call(item, "supportsMultiInstance")) {
+                selection.reject(R.string.duplicate);
+                return;
+            }
+            start = startOf(context, Reflect.call(item, "getIntent"), user, again);
+        }
+        if (start == null) selection.reject(R.string.unsupported);
+        else selection.add(new App(-1, start, name), icon, Reflect.get(item, "title"), null, from);
+    }
+
+    private PendingIntent startOf(Context context, Intent app, UserHandle user, boolean again)
+            throws ReflectiveOperationException {
+        Intent intent = new Intent(app).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (again) intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+        // Without a code of its own, a second window would get the flags of the first.
+        return (PendingIntent) Reflect.method(PendingIntent.class, "getActivityAsUser", Context.class, int.class,
+                Intent.class, int.class, Bundle.class, UserHandle.class).invoke(null, context, ++intents, intent,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT, null, user);
+    }
+
+    private static Drawable icon(Context context, Object task) throws ReflectiveOperationException {
+        Drawable icon = Reflect.get(task, "icon");
+        if (icon != null && icon.getConstantState() != null) return icon.getConstantState().newDrawable();
+        PackageManager packages = context.getPackageManager();
+        try {
+            return packages.getActivityIcon(Reflect.<ComponentName>call(Reflect.get(task, "key"), "getComponent"));
+        } catch (PackageManager.NameNotFoundException e) {
+            return packages.getDefaultActivityIcon();
+        }
+    }
+
+    private void cancel(View recents) {
+        end();
+        guarded(() -> cards.reload(recents)).run();
     }
 
     private void end() {
@@ -202,15 +456,14 @@ final class RecentsMenu {
     private static Map<Integer, String> apps(View recents) throws ReflectiveOperationException {
         Map<Integer, String> apps = new LinkedHashMap<>();
         Method cardAt = Reflect.method(recents.getClass(), "getTaskViewAt", int.class);
-        for (int i = 0; i < Reflect.<Integer>call(recents, "getTaskViewCount"); i++) {
+        // Buttons can stand between the cards.
+        for (int i = 0; i < ((ViewGroup) recents).getChildCount(); i++) {
             Object card = cardAt.invoke(recents, i);
             if (card == null) continue;
             for (Object container : Reflect.<List<?>>call(card, "getTaskContainers")) {
                 Object task = Reflect.call(container, "getTask");
-                Object key = Reflect.get(task, "key");
-                ComponentName app = Reflect.call(key, "getComponent");
-                if (app == null || !Reflect.<Boolean>get(task, "isDockable")) continue;
-                apps.put(Reflect.get(key, "id"), Reflect.get(key, "userId") + "/" + app.flattenToShortString());
+                App app = Selection.app(task);
+                if (app.name() != null && Reflect.<Boolean>get(task, "isDockable")) apps.put(app.task(), app.name());
             }
         }
         return apps;
@@ -220,56 +473,79 @@ final class RecentsMenu {
         return recents.getContext().getSharedPreferences("quadsplit", Context.MODE_PRIVATE);
     }
 
-    /** The apps of the last grid if all are still there: the same tasks, or else others of the same apps. */
-    private static int[] lastTasks(View recents) {
+    /** The apps of the last grid if all are still installed: the same tasks, others of the same apps, or a new start. */
+    private List<App> lastTasks(View recents) {
         try {
             Map<Integer, String> apps = apps(recents);
-            List<Integer> tasks = new ArrayList<>();
-            for (String saved : preferences(recents).getString("tasks", "").split(" ")) {
+            List<App> last = new ArrayList<>();
+            String[] all = preferences(recents).getString("tasks", "").split(" ");
+            // A window that is still there goes to its own cell, not to that of a closed one of the same app.
+            Set<Integer> kept = apps.entrySet().stream().filter(e -> List.of(all).contains(e.getKey() + ":" + e.getValue()))
+                    .map(Map.Entry::getKey).collect(Collectors.toSet());
+            for (String saved : all) {
                 int colon = saved.indexOf(':');
                 if (colon < 0) return null;
                 int id = Integer.parseInt(saved.substring(0, colon));
                 String app = saved.substring(colon + 1);
-                Integer task = app.equals(apps.get(id)) ? Integer.valueOf(id) : apps.entrySet().stream()
-                        .filter(e -> e.getValue().equals(app)).map(Map.Entry::getKey).findFirst().orElse(null);
-                if (task == null) return null;
+                Integer task = kept.contains(id) ? Integer.valueOf(id) : apps.entrySet().stream()
+                        .filter(e -> e.getValue().equals(app) && !kept.contains(e.getKey())).map(Map.Entry::getKey).findFirst().orElse(null);
+                PendingIntent start = null;
+                if (task == null) {
+                    start = startOf(recents.getContext(), app, last.stream().anyMatch(a -> a.name().equals(app))
+                            || kept.stream().anyMatch(k -> app.equals(apps.get(k))));
+                    if (start == null) return null;
+                }
                 apps.remove(task);
-                tasks.add(task);
+                last.add(new App(task == null ? -1 : task, start, app));
             }
-            return tasks.stream().mapToInt(id -> id).toArray();
-        } catch (ReflectiveOperationException e) {
+            return last;
+        } catch (ReflectiveOperationException | RuntimeException e) {
             log("Cannot offer the last apps", e);
             return null;
         }
     }
 
-    private static void remember(View recents, int[] tasks) {
-        try {
-            Map<Integer, String> apps = apps(recents);
-            if (!Arrays.stream(tasks).allMatch(apps::containsKey)) return;
-            preferences(recents).edit().remove("last").putString("tasks", Arrays.stream(tasks)
-                    .mapToObj(id -> id + ":" + apps.get(id)).collect(Collectors.joining(" "))).apply();
-        } catch (ReflectiveOperationException e) {
-            log("Cannot remember the apps", e);
-        }
+    /** Null if the app is gone. */
+    private PendingIntent startOf(Context context, String name, boolean again) throws ReflectiveOperationException {
+        int slash = name.indexOf('/');
+        ComponentName component = ComponentName.unflattenFromString(name.substring(slash + 1));
+        UserHandle user = (UserHandle) Reflect.method(UserHandle.class, "of", int.class)
+                .invoke(null, Integer.parseInt(name.substring(0, slash)));
+        LauncherApps launcher = context.getSystemService(LauncherApps.class);
+        List<LauncherActivityInfo> activities = launcher.getActivityList(component.getPackageName(), user);
+        if (activities.isEmpty()) return null;
+        ComponentName main = activities.stream().map(LauncherActivityInfo::getComponentName)
+                .filter(component::equals).findFirst().orElse(activities.get(0).getComponentName());
+        return startOf(context, Intent.makeMainActivity(main), user, again);
+    }
+
+    private static void remember(View recents, List<App> apps) {
+        boolean known = apps.stream().allMatch(app -> app.name() != null);
+        preferences(recents).edit().remove("last").putString("tasks", !known ? "" : apps.stream()
+                .map(app -> app.task() + ":" + app.name()).collect(Collectors.joining(" "))).apply();
     }
 
     /** Leaves Recents the way the stock freeform item does, then asks SystemUI to show the apps. */
-    private void launch(Object target, View recents, int[] tasks) {
-        remember(recents, tasks);
+    private void launch(Object target, View recents, List<App> apps) {
+        remember(recents, apps);
         end();
         Runnable send = () -> recents.getContext().sendBroadcast(new Intent(MainHook.ACTION_START)
                 .setPackage("com.android.systemui")
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                .putExtra(MainHook.EXTRA_TASKS, tasks));
+                .putExtra(MainHook.EXTRA_TASKS, apps.stream().mapToInt(App::task).toArray())
+                .putExtra(MainHook.EXTRA_INTENTS, apps.stream().map(App::intent).toArray(PendingIntent[]::new)));
         Runnable home = guarded(() -> {
             Reflect.method(target.getClass(), "returnToHomescreenAfterFreeformShortcut").invoke(target);
             recents.post(send);
         });
+        guarded(() -> leaveApp(recents, home)).run();
+    }
+
+    /** Shows the picture of the app in use on its card and lets go of its window. */
+    private static void leaveApp(Object recents, Runnable then) throws ReflectiveOperationException {
         Runnable finish = guarded(() -> Reflect.method(recents.getClass(), "finishRecentsAnimation",
-                boolean.class, boolean.class, Runnable.class).invoke(recents, true, false, home));
-        guarded(() -> Reflect.method(recents.getClass(), "switchToScreenshot", Runnable.class)
-                .invoke(recents, finish)).run();
+                boolean.class, boolean.class, Runnable.class).invoke(recents, true, false, then));
+        Reflect.method(recents.getClass(), "switchToScreenshot", Runnable.class).invoke(recents, finish);
     }
 
     private interface Action {
@@ -280,8 +556,8 @@ final class RecentsMenu {
         return () -> {
             try {
                 action.run();
-            } catch (ReflectiveOperationException e) {
-                log("Cannot leave Recents", e);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                log("Cannot change Recents", e);
             }
         };
     }

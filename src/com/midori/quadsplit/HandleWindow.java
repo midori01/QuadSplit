@@ -26,6 +26,7 @@ final class HandleWindow extends View {
         void onDrag(float dx, float dy);
 
         /** Speeds are in pixels per second. */
+        /** The speed is null if the drag was interrupted. */
         void onDragEnd(PointF speed);
 
         void onDoubleTap(Layout.Handle handle);
@@ -150,7 +151,7 @@ final class HandleWindow extends View {
                 speed.recycle();
                 speed = null;
                 animateLength(dp(LENGTH_DP), 200, RELEASE);
-                if (moving) listener.onDragEnd(end);
+                if (moving) listener.onDragEnd(event.getActionMasked() == MotionEvent.ACTION_UP ? end : null);
                 moving = false;
             }
             default -> { }

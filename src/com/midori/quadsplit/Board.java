@@ -86,7 +86,7 @@ final class Board implements HandleWindow.Listener {
     }
 
     PointF split() {
-        return split;
+        return dragging ? dragStart : split;
     }
 
     boolean mirrored() {
@@ -258,14 +258,15 @@ final class Board implements HandleWindow.Listener {
     public void onDragEnd(PointF speed) {
         if (!dragging) return;
         dragging = false;
-        List<Cell> gone = cells.stream().filter(c -> isAtEdge(cells.indexOf(c))).toList();
+        List<Cell> gone = speed == null ? List.of()
+                : cells.stream().filter(c -> isAtEdge(cells.indexOf(c))).toList();
         if (!gone.isEmpty()) {
             split = dragStart;
             owner.onDismissed(gone);
             return;
         }
         PointF from = split;
-        PointF to = new PointF(speed.x == 0 && split.x == dragStart.x ? split.x : snap(split.x, speed.x),
+        PointF to = speed == null ? dragStart : new PointF(speed.x == 0 && split.x == dragStart.x ? split.x : snap(split.x, speed.x),
                 speed.y == 0 && split.y == dragStart.y ? split.y : snap(split.y, speed.y));
         play(from.equals(to) ? 0 : SNAP_MS, SNAP, share ->
                 preview(new PointF(from.x + (to.x - from.x) * share, from.y + (to.y - from.y) * share)),
@@ -324,9 +325,9 @@ final class Board implements HandleWindow.Listener {
     }
 
     /** Lets the remaining cells grow into the places of those that are gone. */
-    void fill(List<Cell> next) {
+    void fill(List<Cell> next, PointF nextSplit) {
         dragging = false;
-        move(next, split, mirrored && next.size() == 3, FILL_MS);
+        move(next, nextSplit, mirrored && next.size() == 3, FILL_MS);
     }
 
     private void move(List<Cell> next, PointF nextSplit, boolean nextMirrored, long duration) {

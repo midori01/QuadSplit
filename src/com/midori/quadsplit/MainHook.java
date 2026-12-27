@@ -13,6 +13,8 @@ public final class MainHook extends XposedModule {
     static final String ACTION_START = "com.midori.quadsplit.START";
     static final String ACTION_PICK = "com.midori.quadsplit.PICK";
     static final String EXTRA_TASKS = "tasks";
+    /** What to start where the task id is -1. */
+    static final String EXTRA_INTENTS = "intents";
     static final int MIN_WIDTH_DP = 600;
     static final String PERMISSION = "android.permission.MANAGE_ACTIVITY_TASKS";
 

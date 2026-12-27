@@ -7,6 +7,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.ActivityManager.RunningTaskInfo;
 import android.app.ActivityOptions;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -191,8 +192,9 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
             public void onReceive(Context c, Intent intent) {
                 int[] tasks = intent.getIntArrayExtra(MainHook.EXTRA_TASKS);
                 if (tasks == null || tasks.length < 2 || tasks.length > MAX_CELLS) return;
+                PendingIntent[] intents = intent.getParcelableArrayExtra(MainHook.EXTRA_INTENTS, PendingIntent.class);
                 try {
-                    start(tasks, savedSplit(tasks.length), false);
+                    start(tasks, intents, savedSplit(tasks.length), false);
                 } catch (Throwable t) {
                     log("Cannot start", t);
                     clear();
@@ -209,6 +211,7 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
     boolean shutDown() {
         if (coordinator == null) return true;
         return Threads.runAndWait(handler, () -> {
+            if (isVisible()) takeSnapshots(apps(-1));
             context.unregisterReceiver(receiver);
             handler.removeCallbacks(settle);
             if (recentsListeners != null) recentsListeners.remove(recentsListener);
@@ -240,7 +243,8 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
         return new PointF(saved.getFloat("x" + count, 0.5f), saved.getFloat("y" + count, 0.5f));
     }
 
-    private void start(int[] tasks, PointF split, boolean mirrored) throws ReflectiveOperationException {
+    private void start(int[] tasks, PendingIntent[] intents, PointF split, boolean mirrored)
+            throws ReflectiveOperationException {
         Configuration screen = rootInfo == null ? context.getResources().getConfiguration()
                 : Reflect.get(rootInfo, "configuration");
         if (screen.smallestScreenWidthDp < MainHook.MIN_WIDTH_DP) return;
@@ -258,7 +262,9 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
         board.clear();
         arrange(wct, new ArrayList<>(cells.subList(0, tasks.length)), split, mirrored);
         for (int i = 0; i < tasks.length; i++) {
-            wct.startTask(tasks[i], launchOptions(used.get(i)));
+            Bundle options = launchOptions(used.get(i));
+            if (tasks[i] != -1) wct.startTask(tasks[i], options);
+            else wct.sendPendingIntent(intents[i], null, options);
         }
         wct.reorder(root, true);
         startTransition.invoke(transitions, TRANSIT_OPEN, wct, null);
@@ -344,17 +350,28 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
     /** Recents takes a picture of the focused app only, the other cards would stay empty. */
     private void takeSnapshots() {
         if (used.isEmpty() || !isVisible()) return;
-        int[] tasks = used.stream().flatMap(c -> c.children.keySet().stream()).mapToInt(id -> id).toArray();
-        new Thread(() -> {
-            try {
-                Class<?> type = Class.forName("android.window.TaskSnapshotManager");
-                Object manager = Reflect.method(type, "getInstance").invoke(null);
-                Method take = Reflect.method(type, "takeSystemTaskSnapshot", int.class, boolean.class, boolean.class);
-                for (int task : tasks) take.invoke(manager, task, true, false);
-            } catch (ReflectiveOperationException e) {
-                log("Cannot take pictures for Recents", e);
+        List<Integer> tasks = apps(-1);
+        new Thread(() -> takeSnapshots(tasks), "QuadSplitSnapshots").start();
+    }
+
+    private List<Integer> apps(int except) {
+        return cells.stream().flatMap(c -> c.children.keySet().stream()).filter(id -> id != except).toList();
+    }
+
+    /** Apps that leave need this first: outside the cell, the picture gets the wrong size. */
+    private static void takeSnapshots(List<Integer> tasks) {
+        try {
+            Class<?> type = Class.forName("android.window.TaskSnapshotManager");
+            Object manager = Reflect.method(type, "getInstance").invoke(null);
+            Method take = Reflect.method(type, "takeSystemTaskSnapshot", int.class, boolean.class, boolean.class);
+            for (int task : tasks) {
+                Object picture = take.invoke(manager, task, true, false);
+                // Only the copy the system keeps is needed.
+                if (picture != null) Reflect.call(picture, "closeBuffer");
             }
-        }, "QuadSplitSnapshots").start();
+        } catch (ReflectiveOperationException e) {
+            log("Cannot take pictures for Recents", e);
+        }
     }
 
     private boolean isVisible() {
@@ -524,6 +541,8 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
                 .invoke(options, cell.token);
         Reflect.method(ActivityOptions.class, "setDisallowEnterPictureInPictureWhileLaunching", boolean.class)
                 .invoke(options, true);
+        options.setPendingIntentBackgroundActivityStartMode(
+                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS);
         return options.toBundle();
     }
 
@@ -541,7 +560,7 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
                 leave(filled.isEmpty() ? -1 : filled.get(0).app().taskId);
                 return;
             }
-            board.fill(filled);
+            board.fill(filled, filled.size() == used.size() ? board.split() : savedSplit(filled.size()));
         } catch (Throwable t) {
             log("Cannot rearrange", t);
         }
@@ -558,6 +577,7 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
     /** Hands every app back to the system. The kept one stays in front if split screen was. */
     private void leave(int keptTaskId) throws ReflectiveOperationException {
         boolean visible = isVisible();
+        if (visible) takeSnapshots(apps(keptTaskId));
         WindowContainerTransaction wct = new WindowContainerTransaction();
         RunningTaskInfo kept = null;
         for (Cell cell : cells) {
@@ -566,7 +586,11 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
                 else wct.reparent(token(child), null, false);
             }
         }
-        if (kept != null) wct.reparent(token(kept), null, visible);
+        if (kept != null) {
+            wct.reparent(token(kept), null, visible);
+            // The launcher learns only this way which app is in front now.
+            if (visible) wct.reorder(token(kept), true);
+        }
         for (Cell cell : used) wct.clearAdjacentRoots(cell.token);
         clear();
         wct.setExcludeImeInsets(root, false);
@@ -607,7 +631,7 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
         RunningTaskInfo focused = Reflect.get(organizer, "mLastFocusedTaskInfo");
         if (focused == null || grid.tasks.length < 2
                 || Arrays.stream(grid.tasks).noneMatch(id -> id == focused.taskId)) return;
-        start(grid.tasks, grid.split, grid.mirrored);
+        start(grid.tasks, null, grid.split, grid.mirrored);
     }
 
     private int focusedChild() throws ReflectiveOperationException {
@@ -701,6 +725,7 @@ final class SplitHost implements InvocationHandler, Board.Owner, Keyboard.Grid {
 
     /** Back on the last screen of an app, or a line dragged to the edge: send the apps to the background. */
     private void sendAway(List<RunningTaskInfo> apps) throws ReflectiveOperationException {
+        takeSnapshots(apps.stream().map(app -> app.taskId).toList());
         WindowContainerTransaction wct = new WindowContainerTransaction();
         for (RunningTaskInfo app : apps) wct.reparent(token(app), null, false);
         closes.add(startTransition.invoke(transitions, TRANSIT_CHANGE, wct, transitionHandler));

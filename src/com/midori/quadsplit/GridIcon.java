@@ -58,6 +58,23 @@ final class GridIcon extends Drawable {
     }
 
     @Override
+    public ConstantState getConstantState() {
+        return new ConstantState() {
+            @Override
+            public Drawable newDrawable() {
+                GridIcon icon = new GridIcon(size);
+                icon.paint.set(paint);
+                return icon;
+            }
+
+            @Override
+            public int getChangingConfigurations() {
+                return 0;
+            }
+        };
+    }
+
+    @Override
     public int getOpacity() {
         return PixelFormat.TRANSLUCENT;
     }
